@@ -24,8 +24,10 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -660,6 +662,142 @@ class ScanScope:
     lines_scanned: int
 
 
+@dataclass
+class VerificationResult:
+    """Result of executing the repository's real test command (--verify)."""
+
+    ran: bool
+    passed: bool
+    command: str
+    exit_code: int | None
+    duration_sec: float
+    output_tail: str = ""
+
+
+def detect_test_command(repo: Path) -> list[str] | None:
+    """Auto-detect the primary test runner command for a repository."""
+    pkg_json = repo / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pkg = {}
+        scripts = pkg.get("scripts", {}) if isinstance(pkg, dict) else {}
+        test_script = scripts.get("test", "") if isinstance(scripts, dict) else ""
+        if isinstance(test_script, str) and test_script.strip() and "no test specified" not in test_script.lower():
+            if (repo / "pnpm-lock.yaml").is_file() and shutil.which("pnpm"):
+                return ["pnpm", "test"]
+            if (repo / "yarn.lock").is_file() and shutil.which("yarn"):
+                return ["yarn", "test"]
+            if shutil.which("npm"):
+                return ["npm", "test"]
+
+    if (repo / "Cargo.toml").is_file() and shutil.which("cargo"):
+        return ["cargo", "test"]
+    if (repo / "go.mod").is_file() and shutil.which("go"):
+        return ["go", "test", "./..."]
+    if (repo / "Package.swift").is_file() and shutil.which("swift"):
+        return ["swift", "test"]
+
+    has_tests_dir = (repo / "tests").is_dir()
+    has_root_tests = any(repo.glob("test_*.py"))
+    has_pytest_cfg = (repo / "pytest.ini").is_file() or (
+        (repo / "pyproject.toml").is_file()
+        and "pytest" in (repo / "pyproject.toml").read_text(encoding="utf-8", errors="ignore").lower()
+    )
+    if (has_pytest_cfg or has_tests_dir) and shutil.which("pytest") and has_pytest_cfg:
+        return ["pytest", "-q"]
+    if has_tests_dir:
+        return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+    if has_root_tests:
+        return [sys.executable, "-m", "unittest", "discover", "-v"]
+
+    return None
+
+
+def run_verification(
+    repo: Path,
+    explicit_cmd: str | None = None,
+    timeout_sec: int = 120,
+) -> VerificationResult:
+    """Execute the detected or explicit test command and capture a real verification receipt."""
+    if explicit_cmd and explicit_cmd.strip():
+        cmd_str = explicit_cmd.strip()
+        use_shell = True
+        cmd_arg: list[str] | str = cmd_str
+    else:
+        detected = detect_test_command(repo)
+        if not detected:
+            return VerificationResult(
+                ran=False,
+                passed=True,
+                command="",
+                exit_code=None,
+                duration_sec=0.0,
+                output_tail="No supported test runner detected.",
+            )
+        cmd_str = " ".join(detected)
+        use_shell = False
+        cmd_arg = detected
+
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd_arg,
+            cwd=str(repo),
+            shell=use_shell,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+        elapsed = round(time.monotonic() - start, 3)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        tail_lines = combined.splitlines()[-12:] if combined else []
+        return VerificationResult(
+            ran=True,
+            passed=(proc.returncode == 0),
+            command=cmd_str,
+            exit_code=proc.returncode,
+            duration_sec=elapsed,
+            output_tail="\n".join(tail_lines),
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = round(time.monotonic() - start, 3)
+        return VerificationResult(
+            ran=True,
+            passed=False,
+            command=cmd_str,
+            exit_code=124,
+            duration_sec=elapsed,
+            output_tail=f"Verification command timed out after {timeout_sec}s.",
+        )
+    except OSError as exc:
+        elapsed = round(time.monotonic() - start, 3)
+        return VerificationResult(
+            ran=True,
+            passed=False,
+            command=cmd_str,
+            exit_code=3,
+            duration_sec=elapsed,
+            output_tail=str(exc),
+        )
+
+
+def format_verification_line(ver: VerificationResult) -> str:
+    """Format a VerificationResult into a concise terminal summary."""
+    if not ver.ran:
+        return f"Verification: SKIPPED ({ver.output_tail})"
+    status = "PASS" if ver.passed else "FAIL"
+    line = f"Verification: {status} — `{ver.command}` (exit={ver.exit_code}, {ver.duration_sec:.2f}s)"
+    if not ver.passed and ver.output_tail:
+        indented = "\n".join(f"  | {ln}" for ln in ver.output_tail.splitlines())
+        return f"{line}\n{indented}"
+    return line
+
+
 def language_of(filepath: str) -> str:
     """Return canonical language key from file extension."""
     ext = Path(filepath).suffix.lower()
@@ -1269,6 +1407,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Output findings as JSON.")
     parser.add_argument("--strict", action="store_true", help="Exit with code 2 on WARNING findings too.")
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Auto-detect and run the project's real test suite for a verification receipt.",
+    )
+    parser.add_argument(
+        "--verify-cmd",
+        help="Explicit test/build command to execute with --verify (e.g. 'pytest -q').",
+    )
+    parser.add_argument(
+        "--verify-timeout",
+        type=int,
+        default=120,
+        help="Timeout in seconds for --verify command (default: 120).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1350,19 +1503,33 @@ def main(argv: list[str] | None = None) -> int:
     critical_count = sum(1 for f in findings if f.severity == "CRITICAL")
     warning_count = sum(1 for f in findings if f.severity == "WARNING")
 
+    ver_result: VerificationResult | None = None
+    if args.verify or args.verify_cmd:
+        ver_result = run_verification(
+            repo=args.repo,
+            explicit_cmd=args.verify_cmd,
+            timeout_sec=args.verify_timeout,
+        )
+
+    verify_failed = ver_result is not None and ver_result.ran and not ver_result.passed
+
     if args.json:
-        payload = {
-            "clean": len(findings) == 0,
+        payload: dict[str, Any] = {
+            "clean": len(findings) == 0 and not verify_failed,
             "critical": critical_count,
             "warnings": warning_count,
             "scope": asdict(scope),
             "findings": [asdict(f) for f in findings],
         }
+        if ver_result is not None:
+            payload["verification"] = asdict(ver_result)
         print(json.dumps(payload, indent=2))
     else:
         print(format_human_report(findings, scope=scope, max_findings=max_findings))
+        if ver_result is not None:
+            print(format_verification_line(ver_result))
 
-    if critical_count > 0:
+    if critical_count > 0 or verify_failed:
         return 1
     if strict_mode and warning_count > 0:
         return 2

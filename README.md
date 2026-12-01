@@ -94,8 +94,33 @@ python scripts/audit_diff.py --json
 # Fail on warnings too (exit code 2)
 python scripts/audit_diff.py --strict
 
+# Audit AND auto-run the project's real test suite for a verified receipt
+python scripts/audit_diff.py --verify
+
 # Exclude custom paths, mute a rule, or show unlimited findings
 python scripts/audit_diff.py --exclude "generated/*" --ignore-rule swallowed-error --max-findings 0
+```
+
+---
+
+## GitHub Action (`uses: ZainCode20/no-fake-done@v1`)
+
+Add `no-fake-done` to any repository's PR checks in 4 lines:
+
+```yaml
+name: Quality Gate
+on: [pull_request]
+
+jobs:
+  no-fake-done:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ZainCode20/no-fake-done@v1
+        with:
+          verify: "true"
 ```
 
 ### Exit Codes

@@ -1,0 +1,146 @@
+name: "no-fake-done"
+description: "Catch AI slop, skipped/zero-assertion tests, incomplete stubs, and leaked secrets before merge."
+author: "ZainCode20"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  path:
+    description: "Repository or directory path to audit."
+    required: false
+    default: "."
+  scope:
+    description: "Audit scope: auto (base ref on PR, all on push), all, changed, or base."
+    required: false
+    default: "auto"
+  base:
+    description: "Git ref/branch to diff against when scope is base or auto."
+    required: false
+    default: ""
+  strict:
+    description: "Fail on WARNING findings as well as CRITICAL."
+    required: false
+    default: "false"
+  verify:
+    description: "Auto-detect and run the project's real test suite."
+    required: false
+    default: "false"
+  verify-cmd:
+    description: "Explicit test command to execute instead of auto-detection."
+    required: false
+    default: ""
+  ignore-rules:
+    description: "Comma-separated list of rule names to ignore (e.g. swallowed-error,debug-print)."
+    required: false
+    default: ""
+  exclude:
+    description: "Comma-separated list of additional file globs to exclude."
+    required: false
+    default: ""
+  max-findings:
+    description: "Maximum findings to print in text output (0 = unlimited)."
+    required: false
+    default: "50"
+
+outputs:
+  clean:
+    description: "Whether the audit (and optional --verify) passed with zero findings."
+    value: ${{ steps.run-audit.outputs.clean }}
+  critical:
+    description: "Number of CRITICAL findings detected."
+    value: ${{ steps.run-audit.outputs.critical }}
+  warnings:
+    description: "Number of WARNING findings detected."
+    value: ${{ steps.run-audit.outputs.warnings }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run no-fake-done
+      id: run-audit
+      shell: python
+      env:
+        NFD_ACTION_PATH: ${{ github.action_path }}
+        NFD_REPO: ${{ inputs.path }}
+        NFD_SCOPE: ${{ inputs.scope }}
+        NFD_BASE: ${{ inputs.base }}
+        NFD_EVENT_NAME: ${{ github.event_name }}
+        NFD_PR_BASE: ${{ github.base_ref }}
+        NFD_STRICT: ${{ inputs.strict }}
+        NFD_VERIFY: ${{ inputs.verify }}
+        NFD_VERIFY_CMD: ${{ inputs.verify-cmd }}
+        NFD_IGNORE_RULES: ${{ inputs.ignore-rules }}
+        NFD_EXCLUDE: ${{ inputs.exclude }}
+        NFD_MAX_FINDINGS: ${{ inputs.max-findings }}
+      run: |
+        import json, os, subprocess, sys
+        from pathlib import Path
+
+        script = Path(os.environ["NFD_ACTION_PATH"]) / "scripts" / "audit_diff.py"
+        cmd = [sys.executable, str(script), "--repo", os.environ.get("NFD_REPO", ".")]
+
+        scope = os.environ.get("NFD_SCOPE", "auto").strip().lower()
+        base = os.environ.get("NFD_BASE", "").strip()
+        if scope == "auto":
+            if os.environ.get("NFD_EVENT_NAME") == "pull_request" and os.environ.get("NFD_PR_BASE"):
+                cmd.extend(["--base", f"origin/{os.environ['NFD_PR_BASE']}"])
+            else:
+                cmd.append("--all")
+        elif scope == "base":
+            target_base = base or (f"origin/{os.environ['NFD_PR_BASE']}" if os.environ.get("NFD_PR_BASE") else "HEAD~1")
+            cmd.extend(["--base", target_base])
+        elif scope == "changed":
+            cmd.append("--changed")
+        else:
+            cmd.append("--all")
+
+        if os.environ.get("NFD_STRICT", "").lower() == "true":
+            cmd.append("--strict")
+        if os.environ.get("NFD_VERIFY", "").lower() == "true":
+            cmd.append("--verify")
+        if os.environ.get("NFD_VERIFY_CMD", "").strip():
+            cmd.extend(["--verify-cmd", os.environ["NFD_VERIFY_CMD"].strip()])
+        for rule in os.environ.get("NFD_IGNORE_RULES", "").split(","):
+            if rule.strip():
+                cmd.extend(["--ignore-rule", rule.strip()])
+        for glob in os.environ.get("NFD_EXCLUDE", "").split(","):
+            if glob.strip():
+                cmd.extend(["--exclude", glob.strip()])
+        if os.environ.get("NFD_MAX_FINDINGS", "").strip():
+            cmd.extend(["--max-findings", os.environ["NFD_MAX_FINDINGS"].strip()])
+
+        proc = subprocess.run([*cmd, "--json"], capture_output=True, text=True)
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+                if gh_out:
+                    with open(gh_out, "a", encoding="utf-8") as f:
+                        f.write(f"clean={str(bool(data.get('clean', False))).lower()}\n")
+                        f.write(f"critical={int(data.get('critical', 0))}\n")
+                        f.write(f"warnings={int(data.get('warnings', 0))}\n")
+
+                scope = data.get("scope", {})
+                findings = data.get("findings", [])
+                print(
+                    f"no-fake-done: {len(findings)} finding(s) across {scope.get('files_scanned', 0)} file(s) "
+                    f"[{scope.get('mode', 'all')}]"
+                )
+                for item in findings[:50]:
+                    print(f"  [{item['severity']}] ({item['rule']}) {item['file']}:{item['line']} - {item['message']}")
+                ver = data.get("verification")
+                if isinstance(ver, dict):
+                    status = "PASS" if ver.get("passed") else ("SKIPPED" if not ver.get("ran") else "FAIL")
+                    print(f"Verification: {status} — {ver.get('command') or ver.get('output_tail')}")
+            except json.JSONDecodeError:
+                print(proc.stdout)
+        if proc.stderr:
+            print(proc.stderr, file=sys.stderr)
+        sys.exit(proc.returncode)
