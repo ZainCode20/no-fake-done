@@ -74,7 +74,7 @@ def evaluate_stop_hook(payload: dict, mode: str) -> dict:
 
     findings = audit_diff.audit_unified_diff(diff_text, exclude_globs=exclude_globs)
     findings.extend(
-        audit_diff.audit_python_files_in_repo(
+        audit_diff.audit_source_files_in_repo(
             repo=repo,
             diff_text=diff_text,
             exclude_globs=exclude_globs,

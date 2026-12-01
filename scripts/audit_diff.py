@@ -324,9 +324,215 @@ def audit_python_ast(
     return findings
 
 
-def _collect_added_python_lines(diff_text: str, exclude_globs: Iterable[str]) -> dict[str, set[int]]:
-    """Extract added line numbers per .py file from a unified diff for targeted AST checks."""
-    py_lines: dict[str, set[int]] = {}
+JS_TEST_HEADER_RE = re.compile(
+    r"^\s*(?:it|test)(?:\.(?:only|concurrent))?\s*\("
+)
+SWIFT_TEST_FUNC_RE = re.compile(r"^\s*(?:private\s+|fileprivate\s+|internal\s+|public\s+|open\s+)?func\s+(test\w*)\s*\(")
+SWIFT_MACRO_TEST_ATTR_RE = re.compile(r"@Test\b")
+SWIFT_ANY_FUNC_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:private\s+|fileprivate\s+|internal\s+|public\s+|open\s+)?func\s+(\w+)\s*\(")
+SWIFT_ASSERT_ANY_RE = re.compile(
+    r"\b(XCTAssert\w*|XCTFail|XCTExpectFailure|XCTestExpectation|waitForExpectations)\b|"
+    r"\bwait\s*\(\s*for:|"
+    r"#(expect|require)\s*\(|"
+    r"\bIssue\.record\s*\(|"
+    r"\b(expect|assert)\s*\(",
+)
+JS_ASSERT_ANY_RE = re.compile(
+    r"\b(assert\w*|expect|should|require)\b\s*[\(\.]|"
+    r"\bassert\s+|"
+    r"\.(toThrow|rejects|resolves)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_brace_block(
+    lines: list[str],
+    start_line_idx: int,
+    open_brace_col: int,
+) -> tuple[int, str] | None:
+    """Return (end_line_idx, block_text) for a balanced {...} block, ignoring strings & comments."""
+    depth = 0
+    in_block_comment = False
+    collected: list[str] = []
+
+    for idx in range(start_line_idx, len(lines)):
+        line = lines[idx]
+        col = open_brace_col if idx == start_line_idx else 0
+        collected.append(line[col:] if idx == start_line_idx else line)
+        in_str: str | None = None
+        escaped = False
+        n = len(line)
+
+        while col < n:
+            ch = line[col]
+            nxt = line[col + 1] if col + 1 < n else ""
+
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    col += 2
+                    continue
+                col += 1
+                continue
+
+            if in_str is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                col += 1
+                continue
+
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                col += 2
+                continue
+            if ch in ('"', "'", "`"):
+                in_str = ch
+                col += 1
+                continue
+
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return idx, "\n".join(collected)
+            col += 1
+
+    return None
+
+
+def _find_opening_brace(lines: list[str], start_idx: int, max_lookahead: int = 3) -> tuple[int, int] | None:
+    """Find the first '{' outside comments/quotes within max_lookahead lines."""
+    limit = min(len(lines), start_idx + max_lookahead + 1)
+    for idx in range(start_idx, limit):
+        line = lines[idx]
+        in_str: str | None = None
+        escaped = False
+        for col, ch in enumerate(line):
+            nxt = line[col + 1] if col + 1 < len(line) else ""
+            if in_str is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch in ('"', "'", "`"):
+                in_str = ch
+                continue
+            if ch == "{":
+                return idx, col
+    return None
+
+
+def audit_js_tests(
+    source: str,
+    filepath: str,
+    changed_lines: set[int] | None = None,
+) -> list[Finding]:
+    """Detect JS/TS test cases (it/test) that contain zero assertions."""
+    if not is_test_file(filepath):
+        return []
+    lines = source.splitlines()
+    findings: list[Finding] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if JS_TEST_HEADER_RE.match(line):
+            brace = _find_opening_brace(lines, idx, max_lookahead=2)
+            if brace is not None:
+                b_idx, b_col = brace
+                block = _extract_brace_block(lines, b_idx, b_col)
+                if block is not None:
+                    end_idx, block_text = block
+                    start_no, end_no = idx + 1, end_idx + 1
+                    touched = changed_lines is None or any(
+                        ln in changed_lines for ln in range(start_no, end_no + 1)
+                    )
+                    ignored = any(INLINE_IGNORE_RE.search(lines[i]) for i in range(idx, end_idx + 1))
+                    skipped = any(p.search(block_text) for p in SKIP_PATTERNS)
+                    if touched and not ignored and not skipped and not JS_ASSERT_ANY_RE.search(block_text):
+                        findings.append(
+                            Finding(
+                                severity="CRITICAL",
+                                rule="empty-test",
+                                file=filepath,
+                                line=start_no,
+                                message="Test case has no assertions (test theater).",
+                                snippet=line.strip(),
+                            )
+                        )
+                    idx = end_idx + 1
+                    continue
+        idx += 1
+    return findings
+
+
+def audit_swift_tests(
+    source: str,
+    filepath: str,
+    changed_lines: set[int] | None = None,
+) -> list[Finding]:
+    """Detect Swift XCTest / Swift Testing functions that contain zero assertions."""
+    if not is_test_file(filepath):
+        return []
+    lines = source.splitlines()
+    findings: list[Finding] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        prev_has_test_attr = idx > 0 and bool(SWIFT_MACRO_TEST_ATTR_RE.search(lines[idx - 1]))
+        same_has_test_attr = bool(SWIFT_MACRO_TEST_ATTR_RE.search(line))
+        m_xctest = SWIFT_TEST_FUNC_RE.match(line)
+        m_swift_testing = SWIFT_ANY_FUNC_RE.match(line) if (prev_has_test_attr or same_has_test_attr) else None
+        match = m_xctest or m_swift_testing
+        if match:
+            func_name = match.group(1)
+            brace = _find_opening_brace(lines, idx, max_lookahead=3)
+            if brace is not None:
+                b_idx, b_col = brace
+                block = _extract_brace_block(lines, b_idx, b_col)
+                if block is not None:
+                    end_idx, block_text = block
+                    start_no, end_no = idx + 1, end_idx + 1
+                    touched = changed_lines is None or any(
+                        ln in changed_lines for ln in range(start_no, end_no + 1)
+                    )
+                    attr_line = lines[idx - 1] if (prev_has_test_attr and idx > 0) else ""
+                    ignored = INLINE_IGNORE_RE.search(attr_line) or any(
+                        INLINE_IGNORE_RE.search(lines[i]) for i in range(idx, end_idx + 1)
+                    )
+                    skipped = any(p.search(attr_line + "\n" + block_text) for p in SWIFT_SKIP_PATTERNS)
+                    if touched and not ignored and not skipped and not SWIFT_ASSERT_ANY_RE.search(block_text):
+                        findings.append(
+                            Finding(
+                                severity="CRITICAL",
+                                rule="empty-test",
+                                file=filepath,
+                                line=start_no,
+                                message=f"Swift test '{func_name}' has no assertions (test theater).",
+                                snippet=line.strip(),
+                            )
+                        )
+                    idx = end_idx + 1
+                    continue
+        idx += 1
+    return findings
+
+
+def _collect_added_source_lines(diff_text: str, exclude_globs: Iterable[str]) -> dict[str, set[int]]:
+    """Extract added line numbers per Python/JS/TS/Swift file from a unified diff."""
+    target_langs = {"python", "js", "swift"}
+    source_lines: dict[str, set[int]] = {}
     current_file: str | None = None
     skip = False
     new_line_no = 0
@@ -345,7 +551,7 @@ def _collect_added_python_lines(diff_text: str, exclude_globs: Iterable[str]) ->
                 skip = True
             else:
                 current_file = target[2:] if target.startswith("b/") else target
-                skip = language_of(current_file) != "python" or is_excluded(current_file, exclude_globs)
+                skip = language_of(current_file) not in target_langs or is_excluded(current_file, exclude_globs)
             continue
         if raw_line.startswith("--- "):
             continue
@@ -356,23 +562,23 @@ def _collect_added_python_lines(diff_text: str, exclude_globs: Iterable[str]) ->
         if current_file is None or skip:
             continue
         if raw_line.startswith("+") and not raw_line.startswith("+++"):
-            py_lines.setdefault(current_file, set()).add(new_line_no)
+            source_lines.setdefault(current_file, set()).add(new_line_no)
             new_line_no += 1
         elif not raw_line.startswith("-") and not raw_line.startswith("\\"):
             new_line_no += 1
-    return py_lines
+    return source_lines
 
 
-def audit_python_files_in_repo(
+def audit_source_files_in_repo(
     repo: Path,
     diff_text: str,
     exclude_globs: Iterable[str],
     full_scan: bool,
 ) -> list[Finding]:
-    """Run AST checks on scanned Python files present in repo."""
-    py_lines = _collect_added_python_lines(diff_text, exclude_globs)
-    ast_findings: list[Finding] = []
-    for rel_path, lines in py_lines.items():
+    """Run structural checks on Python (AST), JS/TS tests, and Swift tests present in repo."""
+    source_lines = _collect_added_source_lines(diff_text, exclude_globs)
+    structural_findings: list[Finding] = []
+    for rel_path, lines in source_lines.items():
         full_path = repo / rel_path
         if not full_path.is_file():
             continue
@@ -382,10 +588,26 @@ def audit_python_files_in_repo(
             source = full_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        ast_findings.extend(
-            audit_python_ast(source, rel_path, changed_lines=None if full_scan else lines)
-        )
-    return ast_findings
+
+        lang = language_of(rel_path)
+        changed = None if full_scan else lines
+        if lang == "python":
+            structural_findings.extend(audit_python_ast(source, rel_path, changed_lines=changed))
+        elif lang == "js":
+            structural_findings.extend(audit_js_tests(source, rel_path, changed_lines=changed))
+        elif lang == "swift":
+            structural_findings.extend(audit_swift_tests(source, rel_path, changed_lines=changed))
+    return structural_findings
+
+
+def audit_python_files_in_repo(
+    repo: Path,
+    diff_text: str,
+    exclude_globs: Iterable[str],
+    full_scan: bool,
+) -> list[Finding]:
+    """Backward-compatible wrapper for structural file checks."""
+    return audit_source_files_in_repo(repo, diff_text, exclude_globs, full_scan)
 
 
 def apply_config_rules(
@@ -1109,7 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not args.diff_file:
         findings.extend(
-            audit_python_files_in_repo(
+            audit_source_files_in_repo(
                 repo=args.repo,
                 diff_text=diff_text,
                 exclude_globs=exclude_globs,

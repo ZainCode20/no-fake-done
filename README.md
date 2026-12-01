@@ -17,8 +17,8 @@ Stop AI coding assistants from claiming *"Done!"* when a codebase or diff contai
 | Language / Ecosystem | Test Theater (`test-skip`, `trivial-assertion`, `removed-assertions`) | Stubs, Errors, Suppressions & Debug Noise |
 | :--- | :--- | :--- |
 | **Python** | `@pytest.mark.skip`, `@unittest.skip`, `assert True`, `assert 1 == 1`, net-removed `assert*` | `TODO`/`FIXME`, `raise NotImplementedError`, single & multi-line `except: pass`, bare `# type: ignore`, `breakpoint()`, `pdb.set_trace()` |
-| **JavaScript / TypeScript** | `test.skip(`, `it.skip(`, `xit(`, `expect(true).toBe(true)`, net-removed `expect`/`assert` | `TODO`/`FIXME`, `throw new Error("not implemented")`, single & multi-line empty `catch {}`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `debugger;`, `console.log(` |
-| **Swift (XCTest & Swift Testing)** | `FooTests.swift` / `MyAppTests/` detection, `throw XCTSkip(`, `XCTSkipIf`/`Unless`, `@Test(.disabled)`, `func disabled_test…`, `XCTAssertTrue(true)`, `#expect(true)`, net-removed `XCTAssert*` / `#expect` | `TODO`/`FIXME`, `fatalError("…not implemented…")` *(exempts `init(coder:)`)*, empty `catch {}`, discarded `try?`, `try!`, `// swiftlint:disable`, `// swiftformat:disable`, `print(` / `debugPrint(` / `dump(` |
+| **JavaScript / TypeScript** | `test.skip(`, `it.skip(`, `xit(`, `expect(true).toBe(true)`, zero-assertion `it()`/`test()`, net-removed `expect`/`assert` | `TODO`/`FIXME`, `throw new Error("not implemented")`, single & multi-line empty `catch {}`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `debugger;`, `console.log(` |
+| **Swift (XCTest & Swift Testing)** | `FooTests.swift` / `MyAppTests/` detection, `throw XCTSkip(`, `XCTSkipIf`/`Unless`, `@Test(.disabled)`, `func disabled_test…`, zero-assertion `func test*()` / `@Test`, `XCTAssertTrue(true)`, `#expect(true)`, net-removed `XCTAssert*` / `#expect` | `TODO`/`FIXME`, `fatalError("…not implemented…")` *(exempts `init(coder:)`)*, empty `catch {}`, discarded `try?`, `try!`, `// swiftlint:disable`, `// swiftformat:disable`, `print(` / `debugPrint(` / `dump(` |
 | **Go / Rust / JVM (Generic)** | `@Ignore`, `t.Skip(`, `FooTest.kt`/`.java`/`.cs` assertion loss | `TODO`/`FIXME`, `todo!()`, `unimplemented!()`, hardcoded secrets (`AKIA…`, `ghp_…`, `sk-…`, private keys), commented-out code blocks |
 
 ---
@@ -30,7 +30,7 @@ Stop AI coding assistants from claiming *"Done!"* when a codebase or diff contai
 | `CRITICAL` | `test-skip` | `@pytest.mark.skip`, `test.skip(`, `xit(`, `throw XCTSkip(`, `@Test(.disabled)`, `@Ignore`, `t.Skip(` |
 | `CRITICAL` | `trivial-assertion` | `assert True`, `expect(true).toBe(true)`, `XCTAssertTrue(true)`, `#expect(true)` |
 | `CRITICAL` | `removed-assertions` | Net loss of `assert` / `expect(` / `XCTAssert*` / `#expect(` lines in test files *(diff modes)* |
-| `CRITICAL` | `empty-test` | Python AST: `def test_*(): pass` / `...` with zero assertions |
+| `CRITICAL` | `empty-test` | Zero-assertion tests: Python `def test_*(): pass`, JS/TS `it()`/`test()` without `expect`/`assert`, Swift `func test*()` / `@Test` without `XCTAssert`/`#expect` |
 | `CRITICAL` | `empty-stub-func` | Python AST: function/method body is only `pass` or `...` *(exempts `@abstractmethod`, `@overload`, `Protocol`/`ABC`)* |
 | `CRITICAL` | `placeholder-stub` | `TODO`, `FIXME`, `raise NotImplementedError`, `fatalError("Not implemented")`, `unimplemented!()` |
 | `CRITICAL` | `hardcoded-secret` | AWS keys (`AKIA...`), GitHub tokens (`ghp_...`), API keys (`sk-...`), private keys *(redacted in output)* |
