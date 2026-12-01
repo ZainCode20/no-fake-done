@@ -103,7 +103,7 @@ python scripts/audit_diff.py --exclude "generated/*" --ignore-rule swallowed-err
 
 ---
 
-## GitHub Action (`uses: ZainCode20/no-fake-done@v1`)
+## GitHub Action (`uses: ZainCode20/no-fake-done@main`)
 
 Add `no-fake-done` to any repository's PR checks in 4 lines:
 
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: ZainCode20/no-fake-done@v1
+      - uses: ZainCode20/no-fake-done@main
         with:
           verify: "true"
 ```
