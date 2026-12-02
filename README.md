@@ -30,13 +30,17 @@ Stop AI coding assistants from claiming *"Done!"* when a codebase or diff contai
 | `CRITICAL` | `test-skip` | `@pytest.mark.skip`, `test.skip(`, `xit(`, `throw XCTSkip(`, `@Test(.disabled)`, `@Ignore`, `t.Skip(` |
 | `CRITICAL` | `trivial-assertion` | `assert True`, `expect(true).toBe(true)`, `XCTAssertTrue(true)`, `#expect(true)` |
 | `CRITICAL` | `removed-assertions` | Net loss of `assert` / `expect(` / `XCTAssert*` / `#expect(` lines in test files *(diff modes)* |
+| `CRITICAL` | `deleted-test-file` | Entire test file deleted (`+++ /dev/null`) or moved out of test directory |
 | `CRITICAL` | `empty-test` | Zero-assertion tests: Python `def test_*(): pass`, JS/TS `it()`/`test()` without `expect`/`assert`, Swift `func test*()` / `@Test` without `XCTAssert`/`#expect` |
 | `CRITICAL` | `empty-stub-func` | Python AST: function/method body is only `pass` or `...` *(exempts `@abstractmethod`, `@overload`, `Protocol`/`ABC`)* |
 | `CRITICAL` | `placeholder-stub` | `TODO`, `FIXME`, `raise NotImplementedError`, `fatalError("Not implemented")`, `unimplemented!()` |
+| `CRITICAL` | `phantom-import` | Python/JS/TS imports missing from `requirements*.txt`/`pyproject.toml`/`package.json` & stdlib |
 | `CRITICAL` | `hardcoded-secret` | AWS keys (`AKIA...`), GitHub tokens (`ghp_...`), API keys (`sk-...`), private keys *(redacted in output)* |
 | `CRITICAL` | `debugger-leftover` | `breakpoint()`, `pdb.set_trace()`, `debugger;` |
+| `WARNING` | `mock-theater` | Tests that only assert mock calls (`assert_called*`, `toHaveBeenCalled*`) without verifying real state/output |
+| `WARNING` | `orphan-file` | Newly added non-entrypoint, non-test files in a diff that aren't referenced anywhere else |
 | `WARNING` | `swallowed-error` | `except Exception: pass`, empty `catch {}`, Swift discarded `try?` and `try!` |
-| `WARNING` | `lint-type-suppression` | `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, bare `# type: ignore`, `// swiftlint:disable` |
+| `WARNING` | `lint-type-suppression` | `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `# type: ignore`, `# noqa`, `#[allow(...)]`, `//nolint`, `@SuppressWarnings`, `// swiftlint:disable` |
 | `WARNING` | `debug-print` | `console.log(`, `console.debug(`, Swift `print(` / `debugPrint(` / `dump(` |
 | `WARNING` | `commented-code-block` | 3+ consecutive lines of commented-out code |
 

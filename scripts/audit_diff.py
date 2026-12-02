@@ -173,6 +173,10 @@ LINT_TYPE_SUPPRESSION_PATTERNS = [
     re.compile(r"@ts-nocheck\b"),
     re.compile(r"\beslint-disable\b"),
     re.compile(r"#\s*type:\s*ignore\s*$"),
+    re.compile(r"#\s*noqa\s*$"),
+    re.compile(r"#\[\s*allow\s*\(\s*(dead_code|unused|clippy::all|warnings)\b"),
+    re.compile(r"//\s*nolint\b"),
+    re.compile(r"@SuppressWarnings\b"),
 ]
 
 SWIFT_SUPPRESSION_PATTERNS = [
@@ -254,6 +258,39 @@ def _is_protocol_or_abc_class(cls_node: ast.ClassDef) -> bool:
     return False
 
 
+PY_MOCK_SETUP_RE = re.compile(r"\b(MagicMock|Mock|patch|monkeypatch)\b")
+PY_MOCK_ASSERT_METHODS = {
+    "assert_called",
+    "assert_called_once",
+    "assert_called_with",
+    "assert_called_once_with",
+    "assert_any_call",
+    "assert_has_calls",
+    "assert_not_called",
+}
+
+
+def _is_python_mock_theater(node: ast.FunctionDef | ast.AsyncFunctionDef, raw_lines: list[str]) -> bool:
+    """Return True if a Python test uses mocks and ONLY asserts mock-call metadata."""
+    end_line = getattr(node, "end_lineno", node.lineno) or node.lineno
+    src_slice = "\n".join(raw_lines[max(0, node.lineno - 1) : end_line])
+    if not PY_MOCK_SETUP_RE.search(src_slice):
+        return False
+
+    has_real_assert = False
+    has_mock_assert = False
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assert):
+            has_real_assert = True
+        elif isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+            attr = child.func.attr
+            if attr in PY_MOCK_ASSERT_METHODS:
+                has_mock_assert = True
+            elif attr.startswith("assert") and attr not in PY_MOCK_ASSERT_METHODS:
+                has_real_assert = True
+    return has_mock_assert and not has_real_assert
+
+
 def audit_python_ast(
     source: str,
     filepath: str,
@@ -321,6 +358,18 @@ def audit_python_ast(
                                 snippet=snippet,
                             )
                         )
+                elif test_file and node.name.startswith("test") and _is_python_mock_theater(node, raw_lines):
+                    snippet = raw_lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(raw_lines) else ""
+                    findings.append(
+                        Finding(
+                            severity="WARNING",
+                            rule="mock-theater",
+                            file=filepath,
+                            line=node.lineno,
+                            message=f"Test '{node.name}' only asserts mock calls with no real state/output assertions.",
+                            snippet=snippet,
+                        )
+                    )
 
     visit_block(tree.body)
     return findings
@@ -345,6 +394,9 @@ JS_ASSERT_ANY_RE = re.compile(
     r"\.(toThrow|rejects|resolves)\b",
     re.IGNORECASE,
 )
+JS_MOCK_CREATE_RE = re.compile(r"\b(jest\.fn|vi\.fn|jest\.spyOn|vi\.spyOn|sinon\.stub)\s*\(")
+JS_MOCK_MATCHER_RE = re.compile(r"\.(toHaveBeenCalled\w*|toBeCalled\w*)\s*\(")
+JS_EXPECT_LINE_RE = re.compile(r"\b(expect|assert\w*)\s*\(")
 
 
 def _extract_brace_block(
@@ -473,6 +525,19 @@ def audit_js_tests(
                                 snippet=line.strip(),
                             )
                         )
+                    elif touched and not ignored and not skipped and JS_MOCK_CREATE_RE.search(block_text):
+                        expect_lines = [ln for ln in block_text.splitlines() if JS_EXPECT_LINE_RE.search(ln)]
+                        if expect_lines and all(JS_MOCK_MATCHER_RE.search(ln) for ln in expect_lines):
+                            findings.append(
+                                Finding(
+                                    severity="WARNING",
+                                    rule="mock-theater",
+                                    file=filepath,
+                                    line=start_no,
+                                    message="Test only asserts mock calls without verifying real return values or state.",
+                                    snippet=line.strip(),
+                                )
+                            )
                     idx = end_idx + 1
                     continue
         idx += 1
@@ -571,14 +636,363 @@ def _collect_added_source_lines(diff_text: str, exclude_globs: Iterable[str]) ->
     return source_lines
 
 
+PY_IMPORT_ALIASES = {
+    "pil": "pillow",
+    "cv2": "opencv_python",
+    "yaml": "pyyaml",
+    "bs4": "beautifulsoup4",
+    "sklearn": "scikit_learn",
+    "dotenv": "python_dotenv",
+    "jwt": "pyjwt",
+    "dateutil": "python_dateutil",
+    "crypto": "pycryptodome",
+    "serial": "pyserial",
+    "fitz": "pymupdf",
+    "magic": "python_magic",
+    "gi": "pygobject",
+    "wx": "wxpython",
+}
+
+NODE_BUILTINS = {
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
+    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline",
+    "repl", "stream", "string_decoder", "timers", "tls", "trace_events", "tty",
+    "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+}
+
+JS_IMPORT_RE = re.compile(
+    r"""(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]"""
+)
+
+ORPHAN_ENTRYPOINT_STEMS = {
+    "__init__", "__main__", "main", "app", "index", "cli", "server",
+    "manage", "setup", "conftest", "package", "mod", "lib",
+    "appdelegate", "scenedelegate", "contentview",
+}
+
+
+def _norm_py_pkg(name: str) -> str:
+    return re.sub(r"[-_.]+", "_", name.strip().lower())
+
+
+def _load_python_manifest_packages(repo: Path) -> set[str] | None:
+    """Return normalized declared Python packages, or None if no Python manifest exists."""
+    req_files = sorted(repo.glob("requirements*.txt"))
+    pyproject = repo / "pyproject.toml"
+    if not req_files and not pyproject.is_file():
+        return None
+
+    pkgs: set[str] = set()
+    req_name_re = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+    for rf in req_files:
+        try:
+            for line in rf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                if not stripped or stripped.startswith(("-", "--", "git+", "http://", "https://")):
+                    continue
+                m = req_name_re.match(stripped)
+                if m:
+                    pkgs.add(_norm_py_pkg(m.group(1)))
+        except OSError:
+            continue
+
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="ignore")
+            in_deps_array = False
+            in_poetry_deps = False
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("["):
+                    in_deps_array = False
+                    in_poetry_deps = s == "[tool.poetry.dependencies]"
+                    continue
+                if in_poetry_deps and "=" in s and not s.startswith("#"):
+                    key = s.split("=", 1)[0].strip().strip('"\'')
+                    if key and key.lower() != "python":
+                        pkgs.add(_norm_py_pkg(key))
+                elif re.match(r"^(dependencies|dev-dependencies)\s*=\s*\[", s):
+                    in_deps_array = "]" not in s
+                    for item in re.findall(r"""['"]([A-Za-z0-9][A-Za-z0-9._-]*)""", s):
+                        pkgs.add(_norm_py_pkg(item))
+                elif in_deps_array:
+                    for item in re.findall(r"""['"]([A-Za-z0-9][A-Za-z0-9._-]*)""", s):
+                        pkgs.add(_norm_py_pkg(item))
+                    if "]" in s:
+                        in_deps_array = False
+        except OSError:
+            pass
+
+    return pkgs
+
+
+def _collect_local_python_modules(repo: Path) -> set[str]:
+    """Collect top-level local Python module/package names in repo, src/, and app/."""
+    local: set[str] = set()
+    for base in (repo, repo / "src", repo / "app", repo / "scripts", repo / "tests"):
+        if not base.is_dir():
+            continue
+        try:
+            for entry in base.iterdir():
+                if entry.is_dir() and not entry.name.startswith("."):
+                    local.add(entry.name.lower())
+                elif entry.is_file() and entry.suffix == ".py":
+                    local.add(entry.stem.lower())
+        except OSError:
+            continue
+    return local
+
+
+def _load_js_manifest_packages(repo: Path) -> set[str] | None:
+    """Return declared npm package names from package.json, or None if absent."""
+    pkg_json = repo / "package.json"
+    if not pkg_json.is_file():
+        return None
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pkgs: set[str] = set()
+    for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            for k in sec.keys():
+                pkgs.add(str(k))
+                if str(k).startswith("@types/"):
+                    pkgs.add(str(k)[len("@types/"):])
+    return pkgs
+
+
+def audit_python_phantom_imports(
+    source: str,
+    filepath: str,
+    declared_pkgs: set[str],
+    local_modules: set[str],
+    changed_lines: set[int] | None = None,
+) -> list[Finding]:
+    """Flag Python imports not in stdlib, local modules, or requirements/pyproject."""
+    try:
+        tree = ast.parse(source, filename=filepath)
+    except SyntaxError:
+        return []
+
+    raw_lines = source.splitlines()
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+    findings: list[Finding] = []
+
+    def is_optional_import(try_node: ast.Try) -> bool:
+        for handler in try_node.handlers:
+            if handler.type is None:
+                return True
+            if isinstance(handler.type, ast.Name) and handler.type.id in {"ImportError", "ModuleNotFoundError"}:
+                return True
+            if isinstance(handler.type, ast.Tuple):
+                for elt in handler.type.elts:
+                    if isinstance(elt, ast.Name) and elt.id in {"ImportError", "ModuleNotFoundError"}:
+                        return True
+        return False
+
+    optional_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try) and is_optional_import(node):
+            for stmt in node.body:
+                optional_lines.add(stmt.lineno)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if changed_lines is not None and node.lineno not in changed_lines:
+                continue
+            if node.lineno in optional_lines:
+                continue
+            if 1 <= node.lineno <= len(raw_lines) and INLINE_IGNORE_RE.search(raw_lines[node.lineno - 1]):
+                continue
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if _is_known_py_module(top, stdlib, local_modules, declared_pkgs):
+                    continue
+                findings.append(
+                    Finding(
+                        severity="CRITICAL",
+                        rule="phantom-import",
+                        file=filepath,
+                        line=node.lineno,
+                        message=f"Import '{top}' is not in Python stdlib, local modules, or project dependencies.",
+                        snippet=raw_lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(raw_lines) else "",
+                    )
+                )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 or not node.module:
+                continue
+            if changed_lines is not None and node.lineno not in changed_lines:
+                continue
+            if node.lineno in optional_lines:
+                continue
+            if 1 <= node.lineno <= len(raw_lines) and INLINE_IGNORE_RE.search(raw_lines[node.lineno - 1]):
+                continue
+            top = node.module.split(".", 1)[0]
+            if _is_known_py_module(top, stdlib, local_modules, declared_pkgs):
+                continue
+            findings.append(
+                Finding(
+                    severity="CRITICAL",
+                    rule="phantom-import",
+                    file=filepath,
+                    line=node.lineno,
+                    message=f"Import '{top}' is not in Python stdlib, local modules, or project dependencies.",
+                    snippet=raw_lines[node.lineno - 1].strip() if 1 <= node.lineno <= len(raw_lines) else "",
+                )
+            )
+    return findings
+
+
+def _is_known_py_module(
+    top: str,
+    stdlib: frozenset[str] | set[str],
+    local_modules: set[str],
+    declared_pkgs: set[str],
+) -> bool:
+    if top in stdlib or top.lower() in local_modules:
+        return True
+    norm = _norm_py_pkg(top)
+    if norm in declared_pkgs:
+        return True
+    alias_pkg = PY_IMPORT_ALIASES.get(norm)
+    return alias_pkg is not None and alias_pkg in declared_pkgs
+
+
+def audit_js_phantom_imports(
+    source: str,
+    filepath: str,
+    declared_pkgs: set[str],
+    changed_lines: set[int] | None = None,
+) -> list[Finding]:
+    """Flag JS/TS package imports missing from package.json and Node built-ins."""
+    findings: list[Finding] = []
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if changed_lines is not None and idx not in changed_lines:
+            continue
+        if INLINE_IGNORE_RE.search(line):
+            continue
+        for match in JS_IMPORT_RE.finditer(line):
+            spec = match.group(1).strip()
+            if not spec or spec.startswith((".", "/", "@/", "~/", "#", "node:")):
+                continue
+            if spec.startswith("@"):
+                parts = spec.split("/")
+                pkg = "/".join(parts[:2]) if len(parts) >= 2 else spec
+            else:
+                pkg = spec.split("/", 1)[0]
+            if pkg in NODE_BUILTINS or pkg in declared_pkgs:
+                continue
+            findings.append(
+                Finding(
+                    severity="CRITICAL",
+                    rule="phantom-import",
+                    file=filepath,
+                    line=idx,
+                    message=f"Package '{pkg}' is not declared in package.json or Node built-ins.",
+                    snippet=line.strip(),
+                )
+            )
+    return findings
+
+
+def _collect_newly_added_files(diff_text: str, exclude_globs: Iterable[str]) -> list[str]:
+    """Return file paths that were newly created (--- /dev/null) in a unified diff."""
+    added: list[str] = []
+    old_is_null = False
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("diff --git "):
+            old_is_null = False
+        elif raw_line.startswith("--- "):
+            old_is_null = raw_line[4:].strip() == "/dev/null"
+        elif raw_line.startswith("+++ ") and old_is_null:
+            target = raw_line[4:].strip()
+            if target != "/dev/null":
+                rel = target[2:] if target.startswith("b/") else target
+                if not is_excluded(rel, exclude_globs):
+                    added.append(rel)
+            old_is_null = False
+    return added
+
+
+def audit_orphan_files_in_repo(
+    repo: Path,
+    diff_text: str,
+    exclude_globs: Iterable[str],
+) -> list[Finding]:
+    """Flag newly added non-entrypoint, non-test files that are not referenced anywhere else."""
+    new_files = _collect_newly_added_files(diff_text, exclude_globs)
+    candidates = [
+        f
+        for f in new_files
+        if not is_test_file(f) and Path(f).stem.lower() not in ORPHAN_ENTRYPOINT_STEMS
+    ]
+    if not candidates:
+        return []
+
+    is_git = _run_git(["rev-parse", "--is-inside-work-tree"], repo).returncode == 0
+    if is_git:
+        tracked = _run_git(["ls-files"], repo).stdout.splitlines()
+        untracked = _run_git(["ls-files", "--others", "--exclude-standard"], repo).stdout.splitlines()
+        all_paths = list(dict.fromkeys(p.strip().replace("\\", "/") for p in [*tracked, *untracked] if p.strip()))
+    else:
+        all_paths = _walk_plain_directory(repo, exclude_globs)
+
+    other_contents: list[tuple[str, str]] = []
+    for rel in all_paths:
+        if is_excluded(rel, exclude_globs):
+            continue
+        fp = repo / rel
+        if not fp.is_file():
+            continue
+        try:
+            if fp.stat().st_size > MAX_FILE_BYTES:
+                continue
+            raw = fp.read_bytes()
+            if b"\x00" in raw:
+                continue
+            other_contents.append((rel, raw.decode("utf-8", errors="ignore")))
+        except OSError:
+            continue
+
+    findings: list[Finding] = []
+    for cand in candidates:
+        cand_norm = cand.replace("\\", "/")
+        stem = Path(cand_norm).stem
+        if len(stem) < 2:
+            continue
+        ref_re = re.compile(rf"\b{re.escape(stem)}\b")
+        referenced = any(rel != cand_norm and ref_re.search(text) for rel, text in other_contents)
+        if not referenced:
+            findings.append(
+                Finding(
+                    severity="WARNING",
+                    rule="orphan-file",
+                    file=cand_norm,
+                    line=1,
+                    message=f"Newly added file '{cand_norm}' is not imported or referenced anywhere else in the repo.",
+                )
+            )
+    return findings
+
+
 def audit_source_files_in_repo(
     repo: Path,
     diff_text: str,
     exclude_globs: Iterable[str],
     full_scan: bool,
 ) -> list[Finding]:
-    """Run structural checks on Python (AST), JS/TS tests, and Swift tests present in repo."""
+    """Run structural, mock-theater, and phantom-import checks on repo source files."""
     source_lines = _collect_added_source_lines(diff_text, exclude_globs)
+    py_pkgs = _load_python_manifest_packages(repo)
+    py_local = _collect_local_python_modules(repo) if py_pkgs is not None else set()
+    js_pkgs = _load_js_manifest_packages(repo)
+
     structural_findings: list[Finding] = []
     for rel_path, lines in source_lines.items():
         full_path = repo / rel_path
@@ -595,8 +1009,18 @@ def audit_source_files_in_repo(
         changed = None if full_scan else lines
         if lang == "python":
             structural_findings.extend(audit_python_ast(source, rel_path, changed_lines=changed))
+            if py_pkgs is not None:
+                structural_findings.extend(
+                    audit_python_phantom_imports(
+                        source, rel_path, declared_pkgs=py_pkgs, local_modules=py_local, changed_lines=changed
+                    )
+                )
         elif lang == "js":
             structural_findings.extend(audit_js_tests(source, rel_path, changed_lines=changed))
+            if js_pkgs is not None:
+                structural_findings.extend(
+                    audit_js_phantom_imports(source, rel_path, declared_pkgs=js_pkgs, changed_lines=changed)
+                )
         elif lang == "swift":
             structural_findings.extend(audit_swift_tests(source, rel_path, changed_lines=changed))
     return structural_findings
@@ -983,6 +1407,8 @@ def audit_diff_with_stats(
     """Parse a unified diff string and return (findings, files_scanned, lines_scanned)."""
     findings: list[Finding] = []
     current_file: str | None = None
+    old_file: str | None = None
+    rename_from: str | None = None
     current_lang = ""
     skip_current_file = False
     new_line_no = 0
@@ -1023,9 +1449,43 @@ def audit_diff_with_stats(
             flush_comment_block()
             reset_multiline_state()
             current_file = None
+            old_file = None
+            rename_from = None
             current_lang = ""
             skip_current_file = False
             new_line_no = 0
+            continue
+
+        if raw_line.startswith("rename from "):
+            rename_from = raw_line[len("rename from "):].strip()
+            continue
+
+        if raw_line.startswith("rename to "):
+            rename_to = raw_line[len("rename to "):].strip()
+            if (
+                rename_from
+                and is_test_file(rename_from)
+                and not is_test_file(rename_to)
+                and not is_excluded(rename_from, exclude_globs)
+            ):
+                findings.append(
+                    Finding(
+                        severity="CRITICAL",
+                        rule="deleted-test-file",
+                        file=rename_from,
+                        line=1,
+                        message=f"Test file moved out of test directory to '{rename_to}'.",
+                    )
+                )
+            rename_from = None
+            continue
+
+        if raw_line.startswith("--- "):
+            old_target = raw_line[4:].strip()
+            if old_target == "/dev/null":
+                old_file = None
+            else:
+                old_file = old_target[2:] if old_target.startswith("a/") else old_target
             continue
 
         if raw_line.startswith("+++ "):
@@ -1033,6 +1493,16 @@ def audit_diff_with_stats(
             reset_multiline_state()
             target = raw_line[4:].strip()
             if target == "/dev/null":
+                if old_file and is_test_file(old_file) and not is_excluded(old_file, exclude_globs):
+                    findings.append(
+                        Finding(
+                            severity="CRITICAL",
+                            rule="deleted-test-file",
+                            file=old_file,
+                            line=1,
+                            message="Entire test file deleted (possible test-gate bypass).",
+                        )
+                    )
                 current_file = None
                 current_lang = ""
                 skip_current_file = True
@@ -1042,9 +1512,6 @@ def audit_diff_with_stats(
                 skip_current_file = is_excluded(current_file, exclude_globs)
                 if not skip_current_file:
                     scanned_files.add(current_file)
-            continue
-
-        if raw_line.startswith("--- "):
             continue
 
         hunk_match = hunk_re.match(raw_line)
@@ -1491,6 +1958,14 @@ def main(argv: list[str] | None = None) -> int:
                 full_scan=(mode == "all"),
             )
         )
+        if mode in {"diff", "base"}:
+            findings.extend(
+                audit_orphan_files_in_repo(
+                    repo=args.repo,
+                    diff_text=diff_text,
+                    exclude_globs=exclude_globs,
+                )
+            )
 
     ignored_rules = cfg_ignored | {r.strip().lower() for r in args.ignore_rule if r.strip()}
     findings = apply_config_rules(findings, ignored_rules=ignored_rules, severity_overrides=cfg_severities)

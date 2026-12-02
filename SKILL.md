@@ -60,14 +60,14 @@ Exit codes: `0` = clean, `1` = `CRITICAL` findings, `2` = `WARNING` with
 ### 2. Resolve Every `CRITICAL` Finding (in Audit & Fix Mode)
 
 Never report a task as complete while any `CRITICAL` finding remains in your changes:
-- **Test Theater (`test-skip`, `trivial-assertion`, `removed-assertions`):**
-  Restore deleted assertions, remove skip markers (`@pytest.mark.skip`,
+- **Test Theater (`test-skip`, `trivial-assertion`, `removed-assertions`, `deleted-test-file`, `empty-test`):**
+  Restore deleted test files and assertions, remove skip markers (`@pytest.mark.skip`,
   `test.skip`, `throw XCTSkip`, `@Test(.disabled)`), and replace tautologies
   (`assert True`, `expect(true).toBe(true)`, `XCTAssertTrue(true)`, `#expect(true)`)
   with real behavioral assertions.
-- **Placeholder Stubs (`placeholder-stub`):**
-  Implement missing logic or remove dead `TODO`/`FIXME`/`NotImplementedError`/
-  `fatalError("Not implemented")` stubs.
+- **Placeholder Stubs & Phantom Imports (`placeholder-stub`, `empty-stub-func`, `phantom-import`):**
+  Implement missing logic, remove dead `TODO`/`FIXME`/`NotImplementedError`/
+  `fatalError("Not implemented")` stubs, and declare or remove hallucinated packages.
 - **Hardcoded Secrets (`hardcoded-secret`):**
   Remove credentials/keys immediately and load them from environment variables.
 - **Debug Leftovers (`debugger-leftover`):**
